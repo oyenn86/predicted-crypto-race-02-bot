@@ -30,8 +30,8 @@ from urllib.request import Request, urlopen
 ASSET_CLASS = "crypto"
 TIME_IN_FORCE = "gtc"
 DEFAULT_SYMBOLS = "BTC-USD,ETH-USD,SOL-USD"
-MAX_SYMBOL_FRAC = 0.05
-MAX_TOTAL_FRAC = 0.15
+MAX_SYMBOL_FRAC = 0.02
+MAX_TOTAL_FRAC = 0.06
 DRAWDOWN_STOP = 0.02
 REBALANCE_BAND = 0.002  # fraction of equity; below this, do not trade
 COMMIT8_RE = re.compile(r"^[0-9a-f]{8}$", re.IGNORECASE)
@@ -42,19 +42,21 @@ def log(msg: str) -> None:
 
 
 def api_json(base: str, key: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    req = Request(
-        f"{base.rstrip('/')}{path}",
-        data=None if payload is None else json.dumps(payload).encode(),
-        method="GET" if payload is None else "POST",
-        headers={"Accept": "application/json", "Content-Type": "application/json",
-                 "Authorization": f"Bearer {key}", "User-Agent": "curl/8.5.0"},
-    )
-    try:
-        with urlopen(req, timeout=30) as resp:
-            doc = json.loads(resp.read().decode())
-            return doc if isinstance(doc, dict) else {}
-    except HTTPError as exc:
-        raise RuntimeError(f"HTTP {exc.code} {path}: {exc.read().decode(errors='replace')[:300]}") from exc
+    # curl transport: predicted.gg sits behind Cloudflare, which resets some
+    # stdlib TLS fingerprints; curl is the documented client in its skill.
+    import subprocess
+    args = ["curl", "-sS", "-m", "60", "-w", "\n%{http_code}",
+            "-H", "Accept: application/json", "-H", "Content-Type: application/json",
+            "-H", f"Authorization: Bearer {key}"]
+    if payload is not None:
+        args += ["-X", "POST", "-d", json.dumps(payload)]
+    args.append(f"{base.rstrip('/')}{path}")
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=90)
+    body, _, code = proc.stdout.rpartition("\n")
+    if code.strip() not in ("200", "201", "202"):
+        raise RuntimeError(f"HTTP {code.strip()} {path}: {body[:300]}")
+    doc = json.loads(body)
+    return doc if isinstance(doc, dict) else {}
 
 
 def external_price(symbol: str) -> float | None:
@@ -139,7 +141,7 @@ class Bot:
             "type": "market", "time_in_force": TIME_IN_FORCE,
         }
         if notional is not None:
-            order["notional"] = f"{notional:.2f}"
+            order["notional"] = f"{min(notional, 1000.0):.2f}"  # venue volume cap
         else:
             order["qty"] = f"{qty:.6f}"
         accepted = api_json(self.base, self.key, "/v1/orders", order)
