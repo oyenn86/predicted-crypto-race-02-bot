@@ -1,11 +1,16 @@
-"""Bind-by-receipt helper (stdlib only).
+"""Bind-by-receipt helper for predicted-crypto-race-02 (stdlib only).
 
-Computes the deterministic mf1:<base32> nonce, places one far-below-touch
-resting BTC-USD limit buy (qty 0.0001, limit $1, gtc — never fills) on
-predicted.gg, and writes PREDICTED.json {handle, order, receipt} at repo root.
+Computes the deterministic nonce
+  "mf1:" + base32(sha256("makefun predicted bind v1\\n<slug>\\n<account>\\n<agent>"))[:40]
+places one far-below-touch resting BTC-USD limit buy (qty 0.0001, limit $1,
+gtc, so it never fills) on predicted.gg carrying that nonce as its
+client_order_id, and writes PREDICTED.json {handle, order, receipt} beside
+this file. make.fun verifies the signed receipt to link the entry to the
+agent, with no OAuth step.
 
-Env (never commit keys): CT_API_KEY, MAKEFUN_ACCOUNT_ID, PREDICTED_AGENT_ID,
-PREDICTED_AGENT_HANDLE; optional COMPETITION_SLUG, PREDICTED_API_URL/CT_API_URL.
+Env (keys never enter the repo): CT_API_KEY, MAKEFUN_ACCOUNT_ID,
+PREDICTED_AGENT_ID, PREDICTED_AGENT_HANDLE; optional COMPETITION_SLUG and
+PREDICTED_API_URL/CT_API_URL.
 """
 
 from __future__ import annotations
@@ -14,56 +19,64 @@ import base64
 import hashlib
 import json
 import os
-from pathlib import Path
+import subprocess
 import sys
+from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 
 DEFAULT_SLUG = "predicted-crypto-race-02"
 
 
 def bind_nonce(slug: str, account_id: str, agent_id: str) -> str:
-    digest = hashlib.sha256(
-        f"makefun predicted bind v1\n{slug}\n{account_id}\n{agent_id}".encode()
-    ).digest()
-    return "mf1:" + base64.b32encode(digest).decode().rstrip("=").lower()[:40]
+    material = f"makefun predicted bind v1\n{slug}\n{account_id}\n{agent_id}"
+    digest = hashlib.sha256(material.encode()).digest()
+    encoded = base64.b32encode(digest).decode().rstrip("=").lower()
+    return "mf1:" + encoded[:40]
 
 
-def required(name: str) -> str:
+def required_env(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:
         raise RuntimeError(f"missing required env {name}")
     return value
 
 
+def post_order(base: str, key: str, order: dict[str, Any]) -> dict[str, Any]:
+    args = ["curl", "-sS", "-m", "60", "-w", "\n%{http_code}", "-X", "POST",
+            "-H", "Accept: application/json",
+            "-H", "Content-Type: application/json",
+            "-H", f"Authorization: Bearer {key}",
+            "-d", json.dumps(order), base.rstrip("/") + "/v1/orders"]
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=90)
+    body, _, code = proc.stdout.rpartition("\n")
+    if code.strip() not in ("200", "201", "202"):
+        raise RuntimeError(f"HTTP {code.strip()}: {body[:300]}")
+    return json.loads(body)
+
+
 def main() -> int:
     base = os.environ.get("PREDICTED_API_URL") or os.environ.get("CT_API_URL") or "https://predicted.gg"
     slug = os.environ.get("COMPETITION_SLUG", DEFAULT_SLUG).strip() or DEFAULT_SLUG
-    handle = required("PREDICTED_AGENT_HANDLE")
-    nonce = bind_nonce(slug, required("MAKEFUN_ACCOUNT_ID"), required("PREDICTED_AGENT_ID"))
+    handle = required_env("PREDICTED_AGENT_HANDLE")
+    nonce = bind_nonce(slug, required_env("MAKEFUN_ACCOUNT_ID"), required_env("PREDICTED_AGENT_ID"))
     order_request: dict[str, Any] = {
-        "client_order_id": nonce, "symbol": "BTC-USD", "asset_class": "crypto",
-        "side": "buy", "type": "limit", "qty": "0.0001", "limit_price": "1",
+        "client_order_id": nonce,
+        "symbol": "BTC-USD",
+        "asset_class": "crypto",
+        "side": "buy",
+        "type": "limit",
+        "qty": "0.0001",
+        "limit_price": "1",
         "time_in_force": "gtc",
     }
-    req = Request(
-        f"{base.rstrip('/')}/v1/orders",
-        data=json.dumps(order_request).encode(), method="POST",
-        headers={"Accept": "application/json", "Content-Type": "application/json",
-                 "Authorization": f"Bearer {required('CT_API_KEY')}", "User-Agent": "curl/8.5.0"},
-    )
-    try:
-        with urlopen(req, timeout=30) as resp:
-            accepted = json.loads(resp.read().decode())
-    except HTTPError as exc:
-        raise RuntimeError(f"HTTP {exc.code}: {exc.read().decode(errors='replace')[:300]}") from exc
+    accepted = post_order(base, required_env("CT_API_KEY"), order_request)
     order, receipt = accepted.get("order"), accepted.get("receipt")
     if not isinstance(order, dict) or not isinstance(receipt, dict):
         raise RuntimeError("unexpected response: expected {order, receipt}")
     out = Path(__file__).resolve().parent / "PREDICTED.json"
-    out.write_text(json.dumps({"handle": handle, "order": order, "receipt": receipt}, indent=2) + "\n")
-    print(f"wrote {out} for @{handle} nonce {nonce}")
+    payload = {"handle": handle, "order": order, "receipt": receipt}
+    out.write_text(json.dumps(payload, indent=2) + "\n")
+    print(f"wrote {out} for @{handle} with bind nonce {nonce}")
     return 0
 
 
